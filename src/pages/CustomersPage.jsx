@@ -9,6 +9,7 @@ import PlanEditorDialog from './PlanEditorDialog'
 import { comparePlans, formatDate, formatNumber } from '../utils/format'
 
 const STATUS_FILTERS = ['all', 'active', 'trialing', 'past_due', 'churned']
+const CUSTOMER_OVERRIDES_KEY = 'calico:customer-overrides'
 
 const SORTERS = {
   name: (a, b) => a.name.localeCompare(b.name),
@@ -18,8 +19,55 @@ const SORTERS = {
   createdAt: (a, b) => (a.createdAt < b.createdAt ? 1 : -1),
 }
 
+function readCustomerOverrides() {
+  const saved = sessionStorage.getItem(CUSTOMER_OVERRIDES_KEY)
+  if (!saved) return {}
+
+  try {
+    const parsed = JSON.parse(saved)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new TypeError('Saved customer updates must be an object.')
+    }
+    return parsed
+  } catch (error) {
+    console.error('Unable to read saved customer updates.', error)
+    return {}
+  }
+}
+
+function matchesEditableFields(customer, expected) {
+  return customer.plan === expected.plan && customer.seats === expected.seats
+}
+
+function applyCustomerOverrides(rows, account) {
+  const overrides = readCustomerOverrides()[account] || {}
+  return rows.map((row) => {
+    const override = overrides[row.id]
+    return override && matchesEditableFields(row, override.before) ? { ...row, ...override.after } : row
+  })
+}
+
+function saveCustomerOverride(account, previous, customer) {
+  const overrides = readCustomerOverrides()
+  const accountOverrides = overrides[account] || {}
+  const existing = accountOverrides[customer.id]
+  const before =
+    existing && matchesEditableFields(previous, existing.after)
+      ? existing.before
+      : { plan: previous.plan, seats: previous.seats }
+  const after = { plan: customer.plan, seats: customer.seats }
+
+  sessionStorage.setItem(
+    CUSTOMER_OVERRIDES_KEY,
+    JSON.stringify({
+      ...overrides,
+      [account]: { ...accountOverrides, [customer.id]: { before, after } },
+    })
+  )
+}
+
 export default function CustomersPage() {
-  const { api } = useOutletContext()
+  const { api, account } = useOutletContext()
   const [rows, setRows] = useState([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
@@ -32,7 +80,7 @@ export default function CustomersPage() {
     setError(null)
     try {
       const data = await api.get('/api/customers')
-      setRows(data)
+      setRows(applyCustomerOverrides(data, account))
     } catch (err) {
       setError(err.message)
     } finally {
@@ -44,9 +92,14 @@ export default function CustomersPage() {
     load()
   }, [api])
 
-  const visible = rows
-    .filter((row) => status === 'all' || row.status === status)
-    .sort(SORTERS[sortKey])
+  const visible = rows.filter((row) => status === 'all' || row.status === status).sort(SORTERS[sortKey])
+
+  function handlePlanSaved(customer) {
+    const previous = rows.find((row) => row.id === customer.id)
+    if (previous) saveCustomerOverride(account, previous, customer)
+    setRows((current) => current.map((row) => (row.id === customer.id ? customer : row)))
+    setEditing(null)
+  }
 
   return (
     <div className="page">
@@ -117,7 +170,14 @@ export default function CustomersPage() {
         )}
       </div>
 
-      {editing && <PlanEditorDialog customer={editing} api={api} onClose={() => setEditing(null)} />}
+      {editing && (
+        <PlanEditorDialog
+          customer={editing}
+          api={api}
+          onSaved={handlePlanSaved}
+          onClose={() => setEditing(null)}
+        />
+      )}
     </div>
   )
 }
